@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsOptional, ValidateIf } from 'class-validator';
+import { IsDateString, IsNotEmpty, IsOptional, IsUrl, ValidateIf } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { PostTypesEnum } from 'src/utils/enums/post.enum';
 
@@ -23,4 +23,20 @@ export class CreatePostDto {
     value === '' || value === undefined ? undefined : value,
   )
   eventDate?: string;
+
+  @ValidateIf((o) => o.type === PostTypesEnum.LIVE)
+  @IsNotEmpty({ message: 'Le lien est requis pour un live' })
+  @IsUrl({ require_protocol: true }, { message: 'Le lien doit être une URL valide (https://…)' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  link?: string;
+
+  @ValidateIf((o) => o.type === PostTypesEnum.LIVE)
+  @IsNotEmpty({ message: "L'heure de début est requise pour un live" })
+  @IsDateString({}, { message: "L'heure de début est invalide" })
+  liveStart?: string;
+
+  @ValidateIf((o) => o.type === PostTypesEnum.LIVE)
+  @IsNotEmpty({ message: "L'heure de fin est requise pour un live" })
+  @IsDateString({}, { message: "L'heure de fin est invalide" })
+  liveEnd?: string;
 }

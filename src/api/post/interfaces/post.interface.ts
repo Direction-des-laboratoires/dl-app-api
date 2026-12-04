@@ -6,6 +6,9 @@ export interface Post extends Document{
     author:string
     files:string[]
     eventDate:Date
+    link:string
+    liveStart:Date
+    liveEnd:Date
     active:boolean
     deletedBy:string
     updated_at:Date

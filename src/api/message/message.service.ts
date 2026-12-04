@@ -12,6 +12,7 @@ import {
 import { MailService } from 'src/providers/mail-service/mail.service';
 import { MailTemplates } from 'src/providers/mail-service/mail.templates';
 import { PromobileSmsService } from 'src/providers/sms-service/promobile.service';
+import { OsmsSmsService } from 'src/providers/sms-service/osms.service';
 import { User } from 'src/api/user/interfaces/user.interface';
 import { Lab } from 'src/api/labs/interfaces/labs.interface';
 import { Region } from 'src/api/region/interfaces/region.interface';
@@ -59,7 +60,8 @@ export class MessageService {
     @InjectModel('Region') private regionModel: Model<Region>,
     private mailService: MailService,
     private promobileSmsService: PromobileSmsService,
-  ) {}
+    private osmsSmsService: OsmsSmsService,
+  ) { }
 
   private readonly userPopulateForTemplate = [
     {
@@ -208,9 +210,9 @@ export class MessageService {
   }
 
   private generateRandomPassword(length: number = 8): string {
-    const uppercase = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-    const lowercase = 'abcdefghijklmnopqrstuvwxyz';
-    const numbers = '0123456789';
+    const uppercase = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const lowercase = 'abcdefghijkmnopqrstuvwxyz';
+    const numbers = '123456789';
     const allChars = uppercase + lowercase + numbers;
 
     let password = '';
@@ -295,8 +297,9 @@ export class MessageService {
       (user.lab as { name?: string } | undefined)?.name?.trim() ||
       'votre laboratoire';
 
-    await this.promobileSmsService.sendSms({
+    await this.osmsSmsService.sendSms({
       to: phoneNumber,
+      subject: regionAccessMailSubject,
       content: buildRegionAccessSmsText({
         labName,
         email: user.email || '',
@@ -707,27 +710,27 @@ export class MessageService {
     const resultData =
       success && payload.data && typeof payload.data === 'object'
         ? (payload.data as {
-            summary?: {
-              totalFound?: number;
-              totalTargeted?: number;
-              sent?: number;
-              failed?: number;
-              skipped?: number;
-              notFound?: number;
-              canal?: string;
-              regionName?: string | null;
-            };
-            sent?: Array<{
-              email?: string;
-              phoneNumber?: string;
-              channels?: string[];
-            }>;
-            failed?: Array<{
-              email?: string;
-              phoneNumber?: string;
-              error?: string;
-            }>;
-          })
+          summary?: {
+            totalFound?: number;
+            totalTargeted?: number;
+            sent?: number;
+            failed?: number;
+            skipped?: number;
+            notFound?: number;
+            canal?: string;
+            regionName?: string | null;
+          };
+          sent?: Array<{
+            email?: string;
+            phoneNumber?: string;
+            channels?: string[];
+          }>;
+          failed?: Array<{
+            email?: string;
+            phoneNumber?: string;
+            error?: string;
+          }>;
+        })
         : null;
 
     const text = success
@@ -1002,6 +1005,7 @@ export class MessageService {
         .map((user) => ({
           userId: user._id,
           email: user.email,
+          phoneNumber: this.getUserPhoneNumber(user) || undefined,
           reason: 'excluded',
         }));
 
@@ -1043,6 +1047,17 @@ export class MessageService {
       logger.info(`---MESSAGE.SERVICE.CREATE INIT---`);
 
       const { recipients } = createMessageDto;
+
+      logger.info(
+        `---MESSAGE.SERVICE.CREATE MODE--- canal=${createMessageDto.canal} fileRecipients=${recipients?.fileRecipients?.length ?? 0}`,
+      );
+
+      // Mode "envoi par fichier" : les destinataires proviennent d'un fichier
+      // (Excel) importé, transformé côté front en une liste d'objets JSON dont
+      // les clés sont les paramètres mappés (email, phoneNumber, firstname, ...).
+      if (recipients?.fileRecipients && recipients.fileRecipients.length > 0) {
+        return this.createFromFileRecipients(createMessageDto, sentBy, files);
+      }
       const exclusions = [
         ...(createMessageDto.exclusions ?? []),
         ...(recipients.exclusions ?? []),
@@ -1148,11 +1163,11 @@ export class MessageService {
           : regionFilteredContacts.emails;
       const finalPhoneNumbers =
         createMessageDto.canal === CanalEnum.SMS ||
-        createMessageDto.canal === CanalEnum.WHATSAPP
+          createMessageDto.canal === CanalEnum.WHATSAPP
           ? this.excludeContacts(
-              regionFilteredContacts.phoneNumbers,
-              flattenPhoneNumbers(exclusions),
-            )
+            regionFilteredContacts.phoneNumbers,
+            flattenPhoneNumbers(exclusions),
+          )
           : regionFilteredContacts.phoneNumbers;
 
       // Validation selon le canal
@@ -1218,7 +1233,7 @@ export class MessageService {
         if (createMessageDto.canal === CanalEnum.EMAIL) {
           await this.sendMail(message, allUserIds);
         } else if (createMessageDto.canal === CanalEnum.SMS) {
-          await this.sendSms(message, allUserIds);
+          await this.sendSmsWithOSMS(message, allUserIds);
         } else if (createMessageDto.canal === CanalEnum.WHATSAPP) {
           await this.sendWhatsapp(message, allUserIds);
         }
@@ -1246,6 +1261,218 @@ export class MessageService {
       }
     } catch (error) {
       logger.error(`---MESSAGE.SERVICE.CREATE ERROR--- ${error.message}`);
+      throw new HttpException(
+        error.message || 'Erreur lors de la création du message',
+        error.status || HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  /**
+   * Découpe le contenu d'une cellule pouvant contenir plusieurs valeurs
+   * (emails ou numéros) séparées par "/", ",", ";" ou un retour à la ligne.
+   */
+  private splitCellValues(value: unknown): string[] {
+    if (value === null || value === undefined) {
+      return [];
+    }
+    return String(value)
+      .split(/[/;,\n\r]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+  }
+
+  /**
+   * Construit le contexte de personnalisation à partir d'une ligne du fichier.
+   * Les clés correspondent aux paramètres mappés côté front (firstname,
+   * phoneNumber, email, ...) et sont directement utilisables dans le template
+   * ({{firstname}}, {{phoneNumber}}, ...).
+   */
+  private buildFileRowContext(
+    row: Record<string, any>,
+    escapeHtml: boolean,
+  ): Record<string, string> {
+    const context: Record<string, string> = {};
+    for (const [key, value] of Object.entries(row)) {
+      const stringValue = value === null || value === undefined ? '' : String(value);
+      context[key] = escapeHtml ? this.escapeHtml(stringValue) : stringValue;
+    }
+    return context;
+  }
+
+  /**
+   * Envoi d'un message à une liste de destinataires fournie via un fichier.
+   * Chaque ligne peut contenir plusieurs emails et/ou numéros : le message
+   * est alors envoyé à chacun d'eux avec les mêmes informations de la ligne.
+   */
+  private async createFromFileRecipients(
+    createMessageDto: CreateMessageDto,
+    sentBy: string,
+    files?: Express.Multer.File[],
+  ) {
+    try {
+      logger.info(`---MESSAGE.SERVICE.CREATE_FROM_FILE INIT---`);
+
+      const canal = createMessageDto.canal;
+      const rows = createMessageDto.recipients.fileRecipients ?? [];
+
+      const needEmail =
+        canal === CanalEnum.EMAIL || canal === CanalEnum.ALL;
+      const needPhone =
+        canal === CanalEnum.SMS ||
+        canal === CanalEnum.WHATSAPP ||
+        canal === CanalEnum.ALL;
+
+      // Vérifier que les colonnes obligatoires ont bien été mappées.
+      const hasEmailKey = rows.some((row) => 'email' in row);
+      const hasPhoneKey = rows.some((row) => 'phoneNumber' in row);
+
+      if (needEmail && !hasEmailKey) {
+        throw new HttpException(
+          "Une colonne mappée sur le paramètre 'email' est obligatoire pour ce canal",
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (needPhone && !hasPhoneKey) {
+        throw new HttpException(
+          "Une colonne mappée sur le paramètre 'phoneNumber' est obligatoire pour ce canal",
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      type FileDelivery = {
+        channel: 'EMAIL' | 'SMS';
+        to: string;
+        row: Record<string, any>;
+      };
+
+      const deliveries: FileDelivery[] = [];
+      const allEmails = new Set<string>();
+      const allPhoneNumbers = new Set<string>();
+
+      for (const row of rows) {
+        if (needEmail) {
+          for (const email of this.splitCellValues(row.email)) {
+            deliveries.push({ channel: 'EMAIL', to: email, row });
+            allEmails.add(email);
+          }
+        }
+        if (needPhone) {
+          const phones = flattenPhoneNumbers(
+            this.splitCellValues(row.phoneNumber),
+          );
+          for (const phone of phones) {
+            deliveries.push({ channel: 'SMS', to: phone, row });
+            allPhoneNumbers.add(phone);
+          }
+        }
+      }
+
+      if (deliveries.length === 0) {
+        throw new HttpException(
+          'Aucun destinataire valide trouvé dans le fichier',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      // Traiter les pièces jointes
+      const attachmentsUrls: string[] = [];
+      if (files && files.length > 0) {
+        for (const file of files) {
+          try {
+            const url = await uploadFile(file);
+            attachmentsUrls.push(url);
+          } catch (uploadError) {
+            logger.error(
+              `---MESSAGE.SERVICE.UPLOAD_FILE ERROR--- ${uploadError.message}`,
+            );
+          }
+        }
+      }
+
+      const message = new this.messageModel({
+        subject: createMessageDto.subject,
+        content: createMessageDto.content,
+        canal,
+        source: 'FILE',
+        emails: [...allEmails],
+        phoneNumbers: [...allPhoneNumbers],
+        cc: canal === CanalEnum.EMAIL ? createMessageDto.cc ?? [] : [],
+        cci: canal === CanalEnum.EMAIL ? createMessageDto.cci ?? [] : [],
+        sentBy,
+        status: 'pending',
+        attachments: attachmentsUrls,
+      });
+      await message.save();
+
+      try {
+        const attachments = message.attachments?.map((url) => {
+          const filename = url.split('/').pop() || 'attachment';
+          return { filename, path: url };
+        });
+
+        const mailOptions = {
+          cc: message.cc?.length ? message.cc : undefined,
+          bcc: message.cci?.length ? message.cci : undefined,
+        };
+
+        const emailDeliveries = deliveries.filter((d) => d.channel === 'EMAIL');
+        const smsDeliveries = deliveries.filter((d) => d.channel === 'SMS');
+
+        await Promise.all(
+          emailDeliveries.map(async (delivery) => {
+            const context = this.buildFileRowContext(delivery.row, true);
+            const subject = renderMessageTemplate(message.subject, context);
+            const content = renderMessageTemplate(message.content, context);
+            const html = MailTemplates.genericEmail(subject, content);
+            await this.mailService.sendMail({
+              to: delivery.to,
+              subject,
+              html,
+              attachments,
+              ...mailOptions,
+            });
+          }),
+        );
+
+        await Promise.all(
+          smsDeliveries.map((delivery) => {
+            const context = this.buildFileRowContext(delivery.row, false);
+            const subject = renderMessageTemplate(message.subject, context);
+            const content = renderMessageTemplate(message.content, context);
+            return this.osmsSmsService.sendSms({
+              to: delivery.to,
+              subject,
+              content: `${subject}\n\n${content}`,
+            });
+          }),
+        );
+
+        message.status = 'sent';
+        message.sentAt = new Date();
+        await message.save();
+
+        logger.info(
+          `---MESSAGE.SERVICE.CREATE_FROM_FILE SUCCESS--- deliveries=${deliveries.length}`,
+        );
+        return message;
+      } catch (sendError) {
+        message.status = 'failed';
+        message.errorMessage = sendError.message || "Erreur lors de l'envoi";
+        await message.save();
+
+        logger.error(
+          `---MESSAGE.SERVICE.CREATE_FROM_FILE SEND ERROR--- ${sendError.message}`,
+        );
+        throw new HttpException(
+          `Erreur lors de l'envoi du message: ${sendError.message}`,
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+    } catch (error) {
+      logger.error(
+        `---MESSAGE.SERVICE.CREATE_FROM_FILE ERROR--- ${error.message}`,
+      );
       throw new HttpException(
         error.message || 'Erreur lors de la création du message',
         error.status || HttpStatus.INTERNAL_SERVER_ERROR,
@@ -1480,11 +1707,11 @@ export class MessageService {
         const user = this.findUserByPhone(users, phoneNumber);
         const personalized = hasTemplateVariables
           ? this.personalizeMessageParts(
-              message.subject,
-              message.content,
-              user,
-              false,
-            )
+            message.subject,
+            message.content,
+            user,
+            false,
+          )
           : { subject: message.subject, content: message.content };
 
         return this.promobileSmsService.sendSms({
@@ -1500,6 +1727,56 @@ export class MessageService {
       );
     } catch (error) {
       logger.error(`---MESSAGE.SERVICE.SEND_SMS ERROR--- ${error.message}`);
+      throw error;
+    }
+  }
+
+  private async sendSmsWithOSMS(message: Message, recipientUserIds: string[] = []) {
+    try {
+      logger.info(`---MESSAGE.SERVICE.SEND_SMS OSMS INIT---`);
+
+      if (!message.phoneNumbers || message.phoneNumbers.length === 0) {
+        throw new HttpException(
+          'Aucun numéro de téléphone fourni',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      const users = await this.loadUsersForPersonalization(
+        recipientUserIds,
+        [],
+        message.phoneNumbers ?? [],
+      );
+
+      const hasTemplateVariables =
+        messageHasTemplateVariables(message.subject) ||
+        messageHasTemplateVariables(message.content);
+
+      const sendPromises = (message.phoneNumbers ?? []).map((phoneNumber) => {
+        const user = this.findUserByPhone(users, phoneNumber);
+        const personalized = hasTemplateVariables
+          ? this.personalizeMessageParts(
+            message.subject,
+            message.content,
+            user,
+            false,
+          )
+          : { subject: message.subject, content: message.content };
+
+        return this.osmsSmsService.sendSms({
+          to: phoneNumber,
+          subject: personalized.subject,
+          content: `${personalized.subject}\n\n${personalized.content}`,
+        });
+      });
+
+      await Promise.all(sendPromises);
+
+      logger.info(
+        `---MESSAGE.SERVICE.SEND_SMS OSMS SUCCESS--- Sent to ${message.phoneNumbers.length} recipients`,
+      );
+    } catch (error) {
+      logger.error(`---MESSAGE.SERVICE.SEND_SMS OSMS ERROR--- ${error.message}`);
       throw error;
     }
   }
@@ -1529,11 +1806,11 @@ export class MessageService {
         const user = this.findUserByPhone(users, phoneNumber);
         const personalized = hasTemplateVariables
           ? this.personalizeMessageParts(
-              message.subject,
-              message.content,
-              user,
-              false,
-            )
+            message.subject,
+            message.content,
+            user,
+            false,
+          )
           : { subject: message.subject, content: message.content };
 
         return this.promobileSmsService.sendSms({
@@ -1553,6 +1830,51 @@ export class MessageService {
         `---MESSAGE.SERVICE.SEND_WHATSAPP ERROR--- ${error.message}`,
       );
       throw error;
+    }
+  }
+
+  /**
+   * Endpoint de test : envoie un SMS via Orange SMS Pro à un ou plusieurs
+   * numéros, sans passer par la logique de destinataires/persistance.
+   */
+  async testSendSms(params: {
+    to: string | string[];
+    content: string;
+    subject?: string;
+  }) {
+    try {
+      logger.info(`---MESSAGE.SERVICE.TEST_SEND_SMS INIT---`);
+
+      const numbers = Array.isArray(params.to) ? params.to : [params.to];
+      const to = flattenPhoneNumbers(numbers).join('/');
+
+      if (!to) {
+        throw new HttpException(
+          'Aucun numéro de téléphone fourni',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (!params.content || params.content.trim() === '') {
+        throw new HttpException(
+          'Le contenu du SMS est vide',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      const result = await this.osmsSmsService.sendSms({
+        to,
+        content: params.content,
+        subject: params.subject || 'Test SMS',
+      });
+
+      logger.info(`---MESSAGE.SERVICE.TEST_SEND_SMS SUCCESS--- to=${to}`);
+      return result;
+    } catch (error) {
+      logger.error(`---MESSAGE.SERVICE.TEST_SEND_SMS ERROR--- ${error.message}`);
+      throw new HttpException(
+        error.message || "Erreur lors de l'envoi du SMS de test",
+        error.status || HttpStatus.INTERNAL_SERVER_ERROR,
+      );
     }
   }
 
