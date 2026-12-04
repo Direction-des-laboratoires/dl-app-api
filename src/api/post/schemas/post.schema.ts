@@ -28,6 +28,19 @@ export const PostSchema = new mongoose.Schema({
         type:Date,
         default:null
     },
+    // Champs propres aux posts LIVE
+    link:{
+        type:String,
+        default:null
+    },
+    liveStart:{
+        type:Date,
+        default:null
+    },
+    liveEnd:{
+        type:Date,
+        default:null
+    },
     active:{
         type:Boolean,
         default:true
