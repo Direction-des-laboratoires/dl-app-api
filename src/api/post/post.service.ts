@@ -22,9 +22,10 @@ export class PostService {
       const filesUrls = await Promise.all(
         fileList.map((file) => minioUploadFile(file)),
       );
-      const post = new this.postModel(createPostDto);
+      const { coverIndex, ...data } = createPostDto;
+      const post = new this.postModel(data);
       post.author = userId;
-      post.files = filesUrls;
+      post.files = withCoverFirst(filesUrls, coverIndex);
       return await post.save();
     } catch (error) {
       logger.error(`---POST.SERVICE.CREATE ERROR--- ${error}`);
@@ -144,13 +145,30 @@ export class PostService {
     }
   }
 
-  async update(id: string, updatePostDto: UpdatePostDto) {
+  async update(
+    id: string,
+    updatePostDto: UpdatePostDto,
+    files: Express.Multer.File[] = [],
+  ) {
     try {
       logger.info(`---POST.SERVICE.UPDATE INIT---`);
+      const { coverIndex, existingFiles, ...data } = updatePostDto;
+      const changes: any = { ...data, updated_at: new Date() };
+
+      // Fichiers : ceux conservés puis les nouveaux, couverture en tête.
+      // Sans `existingFiles` ni nouveau fichier, la liste reste inchangée.
+      if (existingFiles !== undefined || files.length > 0) {
+        const current =
+          existingFiles ??
+          ((await this.postModel.findById(id).select('files').lean())?.files || []);
+        const uploaded = await Promise.all(files.map((file) => minioUploadFile(file)));
+        changes.files = withCoverFirst([...current, ...uploaded], coverIndex);
+      }
+
       const updated = await this.postModel
         .findByIdAndUpdate(
           id,
-          { ...updatePostDto, updated_at: new Date() },
+          changes,
           { new: true },
         )
         .populate('author', 'firstname lastname phoneNumber email')
@@ -197,4 +215,12 @@ export class PostService {
       );
     }
   }
+}
+
+/** Place le fichier de couverture en tête : le site affiche `files[0]` comme couverture. */
+function withCoverFirst(files: string[], coverIndex?: number): string[] {
+  if (coverIndex === undefined || coverIndex <= 0 || coverIndex >= files.length) {
+    return files;
+  }
+  return [files[coverIndex], ...files.filter((_, i) => i !== coverIndex)];
 }
