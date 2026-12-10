@@ -51,6 +51,8 @@ jobs:
           password: ${{ secrets.SSH_PASSWORD }}
           port: ${{ secrets.SSH_PORT || 22 }}
           script: |
+            # Arrêter le déploiement à la première erreur (ex: build Docker en échec)
+            set -e
             cd /www/wwwroot/dl-app-api
             # Extraire l'archive (écrase les anciens fichiers proprement)
             tar -xzf deploy.tar.gz
