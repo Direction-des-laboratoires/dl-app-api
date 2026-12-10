@@ -98,15 +98,25 @@ export class PostController {
     }
   }
 
+  // Le formulaire d'édition envoie un FormData : sans intercepteur, le corps arrive vide
+  @UseInterceptors(
+    AnyFilesInterceptor({
+      storage: diskStorage({
+        destination: UploadHelper.uploadDirectory,
+      }),
+    }),
+  )
   @Patch(':id')
   async update(
     @Param('id') id: string,
+    @UploadedFiles() files: Express.Multer.File[],
     @Body() updatePostDto: UpdatePostDto,
     @Res() res,
   ) {
     try {
       logger.info(`---POST.CONTROLLER.UPDATE INIT---`);
-      const updated = await this.postService.update(id, updatePostDto);
+      const fileList = Array.isArray(files) ? files : [];
+      const updated = await this.postService.update(id, updatePostDto, fileList);
       logger.info(`---POST.CONTROLLER.UPDATE SUCCESS---`);
       return res.status(HttpStatus.OK).json({
         message: `Post ${id} mis à jour`,

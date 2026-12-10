@@ -1,4 +1,4 @@
-import { IsDateString, IsNotEmpty, IsOptional, IsUrl, ValidateIf } from 'class-validator';
+import { IsDateString, IsInt, IsNotEmpty, IsOptional, IsUrl, Min, ValidateIf } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { PostTypesEnum } from 'src/utils/enums/post.enum';
 
@@ -39,4 +39,11 @@ export class CreatePostDto {
   @IsNotEmpty({ message: "L'heure de fin est requise pour un live" })
   @IsDateString({}, { message: "L'heure de fin est invalide" })
   liveEnd?: string;
+
+  // Index du fichier de couverture (image ou vidéo), placé en tête de `files`
+  @IsOptional()
+  @Transform(({ value }) => (value === '' || value === undefined ? undefined : Number(value)))
+  @IsInt({ message: 'Index de couverture invalide' })
+  @Min(0, { message: 'Index de couverture invalide' })
+  coverIndex?: number;
 }
